@@ -1,0 +1,34 @@
+package app.notibridge
+
+import android.content.Context
+import java.util.UUID
+
+class Prefs(ctx: Context) {
+    private val sp = ctx.applicationContext.getSharedPreferences("notibridge", Context.MODE_PRIVATE)
+
+    private fun flag(k: String, d: Boolean) = sp.getBoolean(k, d)
+    private fun setFlag(k: String, v: Boolean) = sp.edit().putBoolean(k, v).apply()
+
+    var secret: String
+        get() = sp.getString("secret", "") ?: ""
+        set(v) = sp.edit().putString("secret", v).apply()
+
+    /** Master switch for the bridge. */
+    var enabled: Boolean get() = flag("enabled", false); set(v) = setFlag("enabled", v)
+    /** Share this device's notifications with paired devices. */
+    var send: Boolean get() = flag("send", true); set(v) = setFlag("send", v)
+    /** Show notifications that arrive from paired devices. */
+    var receive: Boolean get() = flag("receive", true); set(v) = setFlag("receive", v)
+    /** Dismissing a notification on one device dismisses it on the other. */
+    var syncDismiss: Boolean get() = flag("sync", true); set(v) = setFlag("sync", v)
+    /** If off, only the app name is shared, never the notification text. */
+    var showText: Boolean get() = flag("text", true); set(v) = setFlag("text", v)
+    var useLan: Boolean get() = flag("lan", true); set(v) = setFlag("lan", v)
+    var useBluetooth: Boolean get() = flag("bt", true); set(v) = setFlag("bt", v)
+    var startOnBoot: Boolean get() = flag("boot", true); set(v) = setFlag("boot", v)
+
+    val deviceId: String
+        get() = sp.getString("id", null) ?: UUID.randomUUID().toString().also {
+            sp.edit().putString("id", it).apply()
+        }
+}

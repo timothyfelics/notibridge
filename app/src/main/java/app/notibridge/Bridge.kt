@@ -1,0 +1,106 @@
+package app.notibridge
+
+import android.Manifest
+import android.app.Notification
+import android.app.NotificationChannel
+import android.app.NotificationManager
+import android.content.Context
+import android.content.pm.PackageManager
+import android.os.Build
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.launch
+
+object Bridge {
+    @Volatile private var router: Router? = null
+    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    val status = MutableStateFlow("Off")
+    val lanPeers = MutableStateFlow(0)
+
+    @Synchronized
+    fun start(ctx: Context) {
+        val c = ctx.applicationContext
+        val p = Prefs(c)
+        if (router != null || !p.enabled || p.secret.isBlank()) return
+        val transports = buildList<Transport> {
+            if (p.useLan) add(LanTransport(c))
+            if (p.useBluetooth) add(BluetoothTransport(c))
+        }
+        if (transports.isEmpty()) {
+            status.value = "No connection type enabled"
+            return
+        }
+        val r = Router(
+            transports,
+            Crypto.deriveKey(p.secret),
+            p.deviceId,
+        ) { m -> Notifier.handle(c, p, m) }
+        r.start()
+        router = r
+        status.value = "Running, waiting for devices"
+    }
+
+    fun restart(ctx: Context) {
+        stop()
+        start(ctx)
+    }
+
+    @Synchronized
+    fun stop() {
+        router?.stop()
+        router = null
+        status.value = "Off"
+    }
+
+    /** Sends a sample notification so pairing can be verified without waiting for a real one. */
+    fun sendTest(ctx: Context) {
+        val now = System.currentTimeMillis()
+        send(Msg("post", Prefs(ctx).deviceId, "test-$now", ctx.packageName, "Notibridge",
+            "Test notification", "Sent from ${Build.MODEL}", now))
+    }
+
+    fun send(m: Msg) {
+        val r = router ?: return
+        scope.launch {
+            val via = r.send(m)
+            status.value = if (via != null) "Running, last sent via $via" else "Running, no device reachable"
+        }
+    }
+}
+
+/** Shows mirrored notifications locally and applies remote dismissals. */
+object Notifier {
+    private const val CH = "mirrored"
+
+    fun handle(c: Context, p: Prefs, m: Msg) {
+        if (!p.receive) return
+        val nm = c.getSystemService(NotificationManager::class.java)
+        when (m.type) {
+            "post" -> {
+                if (Build.VERSION.SDK_INT >= 33 &&
+                    c.checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED
+                ) return
+                nm.createNotificationChannel(
+                    NotificationChannel(CH, "Mirrored notifications", NotificationManager.IMPORTANCE_HIGH)
+                )
+                val n = Notification.Builder(c, CH)
+                    .setSmallIcon(R.drawable.ic_stat)
+                    .setContentTitle(m.title.ifBlank { m.app })
+                    .setContentText(m.text)
+                    .setSubText(m.app)
+                    .setWhen(m.ts)
+                    .setShowWhen(true)
+                    .setAutoCancel(true)
+                    .build()
+                // The original notification key is used as the tag so removals can be traced back.
+                nm.notify(m.key, m.key.hashCode(), n)
+            }
+            "dismiss" -> if (p.syncDismiss) {
+                nm.cancel(m.key, m.key.hashCode())
+                CaptureService.inst?.cancelNotification(m.key)
+            }
+        }
+    }
+}
