@@ -27,6 +27,20 @@ class Prefs(ctx: Context) {
     var useBluetooth: Boolean get() = flag("bt", true); set(v) = setFlag("bt", v)
     var startOnBoot: Boolean get() = flag("boot", true); set(v) = setFlag("boot", v)
 
+    /** Extra device addresses (comma separated) for networks that block automatic discovery. */
+    var manualPeers: String
+        get() = sp.getString("manual", "") ?: ""
+        set(v) = sp.edit().putString("manual", v).apply()
+
+    /** false: share every app except the chosen ones. true: share only the chosen apps. */
+    var onlyChosen: Boolean get() = flag("only", false); set(v) = setFlag("only", v)
+
+    var chosen: Set<String>
+        get() = sp.getStringSet("chosen", emptySet())?.toSet() ?: emptySet()
+        set(v) = sp.edit().putStringSet("chosen", HashSet(v)).apply()
+
+    fun appAllowed(pkg: String): Boolean = if (onlyChosen) pkg in chosen else pkg !in chosen
+
     val deviceId: String
         get() = sp.getString("id", null) ?: UUID.randomUUID().toString().also {
             sp.edit().putString("id", it).apply()

@@ -18,6 +18,7 @@ class CaptureService : NotificationListenerService() {
         val p = Prefs(this)
         if (!p.send) return
         if (s.packageName == packageName || s.isOngoing) return
+        if (!p.appAllowed(s.packageName)) return
         if (s.notification.flags and Notification.FLAG_GROUP_SUMMARY != 0) return
 
         val e = s.notification.extras
@@ -44,6 +45,7 @@ class CaptureService : NotificationListenerService() {
     override fun onNotificationRemoved(s: StatusBarNotification) {
         val p = Prefs(this)
         if (!p.syncDismiss) return
+        if (s.packageName != packageName && !p.appAllowed(s.packageName)) return
         // A removed mirrored notification carries the original key as its tag.
         val key = if (s.packageName == packageName) s.tag else s.key
         if (key == null) return

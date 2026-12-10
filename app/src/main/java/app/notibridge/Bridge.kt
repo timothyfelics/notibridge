@@ -24,8 +24,10 @@ object Bridge {
         val c = ctx.applicationContext
         val p = Prefs(c)
         if (router != null || !p.enabled || p.secret.isBlank()) return
+        val key = Crypto.deriveKey(p.secret)
+        val manual = p.manualPeers.split(',', ' ', ';').map { it.trim() }.filter { it.isNotEmpty() }
         val transports = buildList<Transport> {
-            if (p.useLan) add(LanTransport(c))
+            if (p.useLan) add(LanTransport(c, key, p.deviceId, manual))
             if (p.useBluetooth) add(BluetoothTransport(c))
         }
         if (transports.isEmpty()) {
@@ -34,7 +36,7 @@ object Bridge {
         }
         val r = Router(
             transports,
-            Crypto.deriveKey(p.secret),
+            key,
             p.deviceId,
         ) { m -> Notifier.handle(c, p, m) }
         r.start()
@@ -64,8 +66,12 @@ object Bridge {
     fun send(m: Msg) {
         val r = router ?: return
         scope.launch {
-            val via = r.send(m)
-            status.value = if (via != null) "Running, last sent via $via" else "Running, no device reachable"
+            val res = r.send(m)
+            status.value = if (res.via != null) {
+                "Running, sent via ${res.via} to ${res.count} device(s)"
+            } else {
+                "Running, not delivered. ${res.detail}"
+            }
         }
     }
 }

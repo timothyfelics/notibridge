@@ -13,6 +13,8 @@ import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.background
 import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.selection.toggleable
 import androidx.compose.foundation.shape.CircleShape
@@ -30,6 +32,10 @@ import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.unit.dp
 import androidx.core.app.NotificationManagerCompat
 import androidx.core.content.ContextCompat
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
+import java.net.Inet4Address
+import java.net.NetworkInterface
 import java.security.SecureRandom
 
 class MainActivity : ComponentActivity() {
@@ -82,13 +88,17 @@ class MainActivity : ComponentActivity() {
 
     @Composable
     private fun Root(prefs: Prefs, tick: Int) {
-        var about by remember { mutableStateOf(false) }
-        BackHandler(enabled = about) { about = false }
-        if (about) AboutScreen { about = false } else Screen(prefs, tick) { about = true }
+        var page by remember { mutableIntStateOf(0) }
+        BackHandler(enabled = page != 0) { page = 0 }
+        when (page) {
+            1 -> AboutScreen { page = 0 }
+            2 -> AppsScreen(prefs) { page = 0 }
+            else -> Screen(prefs, tick, { page = 1 }, { page = 2 })
+        }
     }
 
     @Composable
-    private fun Screen(prefs: Prefs, tick: Int, onAbout: () -> Unit) {
+    private fun Screen(prefs: Prefs, tick: Int, onAbout: () -> Unit, onApps: () -> Unit) {
         val ctx = LocalContext.current
         val status by Bridge.status.collectAsState()
         val lanPeers by Bridge.lanPeers.collectAsState()
@@ -103,7 +113,9 @@ class MainActivity : ComponentActivity() {
         var boot by remember { mutableStateOf(prefs.startOnBoot) }
         var saved by remember { mutableStateOf(prefs.secret) }
         var draft by remember { mutableStateOf(prefs.secret) }
+        var manual by remember { mutableStateOf(prefs.manualPeers) }
         var reveal by remember { mutableStateOf(false) }
+        val myIps = remember(tick) { localIps() }
         var error by remember { mutableStateOf<String?>(null) }
 
         val listenerOk = remember(tick) { listenerOn() }
@@ -149,6 +161,13 @@ class MainActivity : ComponentActivity() {
                     )
                     Spacer(Modifier.width(8.dp))
                     Text(status, style = MaterialTheme.typography.bodyMedium)
+                }
+                if (myIps.isNotBlank()) {
+                    Text(
+                        "This device: $myIps",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
                 }
                 if (enabled && lan) {
                     Text(
@@ -213,6 +232,20 @@ class MainActivity : ComponentActivity() {
                 }
             }
 
+            // ---- Apps ----
+            Section("Apps") {
+                val n = prefs.chosen.size
+                Text(
+                    when {
+                        prefs.onlyChosen -> "Sharing only $n chosen app(s)"
+                        n == 0 -> "Sharing notifications from all apps"
+                        else -> "Sharing all apps except $n"
+                    },
+                    style = MaterialTheme.typography.bodyMedium,
+                )
+                Button(onClick = onApps, modifier = Modifier.padding(top = 8.dp)) { Text("Choose apps") }
+            }
+
             // ---- Connections ----
             Section("Connections") {
                 ToggleRow("Wi-Fi / LAN", "Fastest. Devices must be on the same network", lan) {
@@ -223,6 +256,17 @@ class MainActivity : ComponentActivity() {
                 }
                 ToggleRow("Start on boot", "Resume automatically after the device restarts", boot) {
                     boot = it; prefs.startOnBoot = it
+                }
+                Row(Modifier.padding(top = 8.dp), verticalAlignment = Alignment.CenterVertically) {
+                    OutlinedTextField(
+                        value = manual,
+                        onValueChange = { manual = it; prefs.manualPeers = it },
+                        label = { Text("Extra device address (optional)") },
+                        supportingText = { Text("e.g. 192.168.1.20. Use if automatic discovery is blocked") },
+                        singleLine = true,
+                        modifier = Modifier.weight(1f),
+                    )
+                    TextButton(onClick = { restart() }) { Text("Apply") }
                 }
             }
 
@@ -239,6 +283,73 @@ class MainActivity : ComponentActivity() {
                 }
             }
 
+        }
+    }
+
+    private fun localIps(): String = try {
+        NetworkInterface.getNetworkInterfaces().toList()
+            .filter { it.isUp && !it.isLoopback }
+            .flatMap { it.interfaceAddresses }
+            .map { it.address }
+            .filterIsInstance<Inet4Address>()
+            .joinToString(", ") { it.hostAddress ?: "" }
+    } catch (e: Exception) { "" }
+
+    private fun loadApps(): List<AppInfo> {
+        val i = Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LAUNCHER)
+        return packageManager.queryIntentActivities(i, 0)
+            .map { AppInfo(it.activityInfo.packageName, it.loadLabel(packageManager).toString()) }
+            .filter { it.pkg != packageName }
+            .distinctBy { it.pkg }
+            .sortedBy { it.label.lowercase() }
+    }
+
+    @Composable
+    private fun AppsScreen(prefs: Prefs, onBack: () -> Unit) {
+        var only by remember { mutableStateOf(prefs.onlyChosen) }
+        var chosen by remember { mutableStateOf(prefs.chosen) }
+        var query by remember { mutableStateOf("") }
+        val apps by produceState<List<AppInfo>?>(null) {
+            value = withContext(Dispatchers.IO) { loadApps() }
+        }
+        val shown = apps?.filter { query.isBlank() || it.label.contains(query, ignoreCase = true) }
+
+        Column(Modifier.fillMaxSize().padding(16.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
+            Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                Text("Choose apps", style = MaterialTheme.typography.headlineMedium, modifier = Modifier.weight(1f))
+                TextButton(onClick = onBack) { Text("Back") }
+            }
+            Section("Mode") {
+                ToggleRow(
+                    "Only share the apps I tick",
+                    if (only) "On: tick the apps to share" else "Off: all apps are shared, tick the ones to leave out",
+                    only,
+                ) { only = it; prefs.onlyChosen = it }
+            }
+            OutlinedTextField(
+                value = query,
+                onValueChange = { query = it },
+                label = { Text("Search apps") },
+                singleLine = true,
+                modifier = Modifier.fillMaxWidth(),
+            )
+            Text(
+                if (only) "Apps to share" else "Apps to leave out",
+                style = MaterialTheme.typography.titleSmall,
+                color = MaterialTheme.colorScheme.primary,
+            )
+            if (shown == null) {
+                Text("Loading apps...")
+            } else {
+                LazyColumn(Modifier.weight(1f)) {
+                    items(shown, key = { it.pkg }) { app ->
+                        ToggleRow(app.label, app.pkg, app.pkg in chosen) { on ->
+                            chosen = if (on) chosen + app.pkg else chosen - app.pkg
+                            prefs.chosen = chosen
+                        }
+                    }
+                }
+            }
         }
     }
 
@@ -358,3 +469,5 @@ class MainActivity : ComponentActivity() {
         }
     }
 }
+
+data class AppInfo(val pkg: String, val label: String)

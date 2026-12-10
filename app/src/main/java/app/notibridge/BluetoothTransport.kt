@@ -47,17 +47,17 @@ class BluetoothTransport(ctx: Context) : Transport {
         }
     }
 
-    override suspend fun send(frame: ByteArray): Boolean = withContext(Dispatchers.IO) {
+    override suspend fun send(frame: ByteArray): Int = withContext(Dispatchers.IO) {
         val a = adapter
-        if (a == null || !a.isEnabled) return@withContext false
-        var ok = false
+        if (a == null || !a.isEnabled) return@withContext 0
+        var ok = 0
         val devices = try { a.bondedDevices.orEmpty() } catch (e: Exception) { emptySet() }
         for (d in devices) {
             try {
                 d.createRfcommSocketToServiceRecord(uuid).use { s ->
                     s.connect()
                     s.outputStream.writeFrame(frame)
-                    ok = true
+                    ok++
                 }
             } catch (e: Exception) {
                 // device not running Notibridge or out of range

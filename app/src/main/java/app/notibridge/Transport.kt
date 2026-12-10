@@ -9,8 +9,10 @@ import javax.crypto.SecretKey
 interface Transport {
     val name: String
     fun start(onFrame: (ByteArray) -> Unit)
-    /** @return true if the frame reached at least one peer. */
-    suspend fun send(frame: ByteArray): Boolean
+    /** Why the last send failed, for display. */
+    val lastError: String? get() = null
+    /** @return how many peers the frame reached. */
+    suspend fun send(frame: ByteArray): Int
     fun stop()
 }
 
@@ -45,11 +47,18 @@ class Router(
         }
     }
 
-    suspend fun send(msg: Msg): String? {
+    suspend fun send(msg: Msg): SendResult {
         val frame = Crypto.seal(key, msg.toBytes())
-        for (t in transports) if (t.send(frame)) return t.name
-        return null
+        val notes = mutableListOf<String>()
+        for (t in transports) {
+            val n = t.send(frame)
+            if (n > 0) return SendResult(t.name, n, "")
+            notes += "${t.name}: ${t.lastError ?: "no device found"}"
+        }
+        return SendResult(null, 0, notes.joinToString("; "))
     }
 
     fun stop() = transports.forEach { it.stop() }
 }
+
+data class SendResult(val via: String?, val count: Int, val detail: String)

@@ -1,8 +1,7 @@
 package app.notibridge
 
 import android.content.Context
-import android.net.nsd.NsdManager
-import android.net.nsd.NsdServiceInfo
+import android.net.wifi.WifiManager
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -11,29 +10,70 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import java.net.DatagramPacket
+import java.net.DatagramSocket
+import java.net.InetAddress
 import java.net.InetSocketAddress
+import java.net.NetworkInterface
 import java.net.ServerSocket
 import java.net.Socket
-import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
+import javax.crypto.SecretKey
 
-/** Peers find each other via mDNS (NSD) and exchange framed, encrypted messages over TCP. */
-class LanTransport(ctx: Context) : Transport {
+/**
+ * Discovery: every few seconds each device broadcasts a tiny encrypted "I'm here" packet (UDP).
+ * Only devices with the same passphrase can read it. Messages then go over TCP.
+ * Addresses typed in by hand are always tried too.
+ */
+class LanTransport(
+    ctx: Context,
+    private val key: SecretKey,
+    private val me: String,
+    private val manual: List<String>,
+) : Transport {
     override val name = "LAN"
+    override var lastError: String? = null
 
-    private val nsd = ctx.applicationContext.getSystemService(Context.NSD_SERVICE) as NsdManager
+    companion object {
+        const val TCP_PORT = 45455
+        const val UDP_PORT = 45454
+    }
+
+    private class Peer(val addr: InetSocketAddress, var seen: Long, val sticky: Boolean)
+
+    private val appCtx = ctx.applicationContext
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
-    private val peers = ConcurrentHashMap<String, InetSocketAddress>()
-    private val svcType = "_notibridge._tcp."
-    private val myName = "notibridge-" + UUID.randomUUID().toString().take(8)
-
+    private val peers = ConcurrentHashMap<String, Peer>()
     private var server: ServerSocket? = null
-    private var regL: NsdManager.RegistrationListener? = null
-    private var discL: NsdManager.DiscoveryListener? = null
+    private var udp: DatagramSocket? = null
+    private var lock: WifiManager.MulticastLock? = null
+    private var tcpPort = TCP_PORT
+
+    private fun publish() {
+        val now = System.currentTimeMillis()
+        peers.entries.removeIf { !it.value.sticky && now - it.value.seen > 20_000 }
+        Bridge.lanPeers.value = peers.size
+    }
 
     override fun start(onFrame: (ByteArray) -> Unit) {
-        val ss = ServerSocket(0)
+        try {
+            val wifi = appCtx.getSystemService(Context.WIFI_SERVICE) as WifiManager
+            lock = wifi.createMulticastLock("notibridge").apply { setReferenceCounted(false); acquire() }
+        } catch (_: Exception) {}
+
+        // ---- manual addresses ----
+        for (entry in manual) {
+            try {
+                val host = entry.substringBefore(':')
+                val port = entry.substringAfter(':', "").toIntOrNull() ?: TCP_PORT
+                peers["manual:$entry"] = Peer(InetSocketAddress(host, port), 0L, true)
+            } catch (_: Exception) {}
+        }
+
+        // ---- TCP receiver ----
+        val ss = try { ServerSocket(TCP_PORT) } catch (e: Exception) { ServerSocket(0) }
         server = ss
+        tcpPort = ss.localPort
         scope.launch {
             while (isActive) {
                 val s = try { ss.accept() } catch (e: Exception) { break }
@@ -52,68 +92,85 @@ class LanTransport(ctx: Context) : Transport {
             }
         }
 
-        val info = NsdServiceInfo().apply {
-            serviceName = myName; serviceType = svcType; port = ss.localPort
+        // ---- UDP: listen for other devices ----
+        try {
+            val us = DatagramSocket(null)
+            us.reuseAddress = true
+            us.broadcast = true
+            us.bind(InetSocketAddress(UDP_PORT))
+            udp = us
+            scope.launch {
+                val buf = ByteArray(512)
+                while (isActive) {
+                    val pk = DatagramPacket(buf, buf.size)
+                    try { us.receive(pk) } catch (e: Exception) { break }
+                    val plain = Crypto.open(key, pk.data.copyOfRange(pk.offset, pk.offset + pk.length)) ?: continue
+                    val parts = String(plain).split("|")
+                    if (parts.size != 2 || parts[0] == me) continue
+                    val port = parts[1].toIntOrNull() ?: continue
+                    val ip = pk.address
+                    peers["${ip.hostAddress}:$port"] =
+                        Peer(InetSocketAddress(ip, port), System.currentTimeMillis(), false)
+                    publish()
+                }
+            }
+        } catch (e: Exception) {
+            lastError = "cannot listen for devices: ${e.message}"
         }
-        regL = object : NsdManager.RegistrationListener {
-            override fun onServiceRegistered(i: NsdServiceInfo) {}
-            override fun onRegistrationFailed(i: NsdServiceInfo, e: Int) {}
-            override fun onServiceUnregistered(i: NsdServiceInfo) {}
-            override fun onUnregistrationFailed(i: NsdServiceInfo, e: Int) {}
-        }
-        nsd.registerService(info, NsdManager.PROTOCOL_DNS_SD, regL)
 
-        discL = object : NsdManager.DiscoveryListener {
-            override fun onDiscoveryStarted(t: String) {}
-            override fun onStartDiscoveryFailed(t: String, e: Int) {}
-            override fun onStopDiscoveryFailed(t: String, e: Int) {}
-            override fun onDiscoveryStopped(t: String) {}
-            override fun onServiceFound(i: NsdServiceInfo) {
-                if (i.serviceName != myName) resolve(i)
-            }
-            override fun onServiceLost(i: NsdServiceInfo) {
-                peers.remove(i.serviceName)
-                Bridge.lanPeers.value = peers.size
+        // ---- UDP: announce ourselves ----
+        scope.launch {
+            val ds = try { DatagramSocket().apply { broadcast = true } } catch (e: Exception) { return@launch }
+            while (isActive) {
+                val payload = Crypto.seal(key, "$me|$tcpPort".toByteArray())
+                for (a in broadcastAddresses()) {
+                    try { ds.send(DatagramPacket(payload, payload.size, a, UDP_PORT)) } catch (_: Exception) {}
+                }
+                publish()
+                delay(3000)
             }
         }
-        nsd.discoverServices(svcType, NsdManager.PROTOCOL_DNS_SD, discL)
     }
 
-    @Suppress("DEPRECATION")
-    private fun resolve(i: NsdServiceInfo) {
-        nsd.resolveService(i, object : NsdManager.ResolveListener {
-            override fun onResolveFailed(s: NsdServiceInfo, e: Int) {
-                // Older Android allows one resolve at a time; retry when busy.
-                if (e == NsdManager.FAILURE_ALREADY_ACTIVE) scope.launch { delay(500); resolve(i) }
+    private fun broadcastAddresses(): List<InetAddress> {
+        val out = mutableSetOf<InetAddress>()
+        try { out.add(InetAddress.getByName("255.255.255.255")) } catch (_: Exception) {}
+        try {
+            for (ni in NetworkInterface.getNetworkInterfaces()) {
+                if (!ni.isUp || ni.isLoopback) continue
+                for (ia in ni.interfaceAddresses) ia.broadcast?.let { out.add(it) }
             }
-            override fun onServiceResolved(s: NsdServiceInfo) {
-                peers[s.serviceName] = InetSocketAddress(s.host, s.port)
-                Bridge.lanPeers.value = peers.size
-            }
-        })
+        } catch (_: Exception) {}
+        return out.toList()
     }
 
-    override suspend fun send(frame: ByteArray): Boolean = withContext(Dispatchers.IO) {
-        var ok = false
-        for ((n, a) in peers) {
+    override suspend fun send(frame: ByteArray): Int = withContext(Dispatchers.IO) {
+        publish()
+        var ok = 0
+        val errors = mutableListOf<String>()
+        for ((_, p) in peers) {
             try {
                 Socket().use { s ->
-                    s.connect(a, 3000)
+                    s.connect(p.addr, 3000)
                     s.getOutputStream().writeFrame(frame)
-                    ok = true
+                    ok++
                 }
             } catch (e: Exception) {
-                peers.remove(n)
-                Bridge.lanPeers.value = peers.size
+                errors += "${p.addr.address?.hostAddress ?: p.addr.hostString}: ${e.message}"
             }
+        }
+        lastError = when {
+            peers.isEmpty() -> "no device found yet (same Wi-Fi? same passphrase?)"
+            errors.isNotEmpty() && ok == 0 -> errors.joinToString(", ")
+            else -> null
         }
         ok
     }
 
     override fun stop() {
-        try { regL?.let { nsd.unregisterService(it) } } catch (_: Exception) {}
-        try { discL?.let { nsd.stopServiceDiscovery(it) } } catch (_: Exception) {}
+        try { udp?.close() } catch (_: Exception) {}
         try { server?.close() } catch (_: Exception) {}
+        try { lock?.release() } catch (_: Exception) {}
         scope.cancel()
         Bridge.lanPeers.value = 0
     }
