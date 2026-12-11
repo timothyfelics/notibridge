@@ -76,7 +76,7 @@ object Bridge {
     }
 }
 
-/** Shows mirrored notifications locally and applies remote dismissals. */
+/** Shows mirrored notifications locally (system notification and/or pop-up) and applies remote dismissals. */
 object Notifier {
     private const val CH = "mirrored"
 
@@ -85,23 +85,36 @@ object Notifier {
         val nm = c.getSystemService(NotificationManager::class.java)
         when (m.type) {
             "post" -> {
-                if (Build.VERSION.SDK_INT >= 33 &&
-                    c.checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED
-                ) return
-                nm.createNotificationChannel(
-                    NotificationChannel(CH, "Mirrored notifications", NotificationManager.IMPORTANCE_HIGH)
-                )
-                val n = Notification.Builder(c, CH)
-                    .setSmallIcon(R.drawable.ic_stat)
-                    .setContentTitle(m.title.ifBlank { m.app })
-                    .setContentText(m.text)
-                    .setSubText(m.app)
-                    .setWhen(m.ts)
-                    .setShowWhen(true)
-                    .setAutoCancel(true)
-                    .build()
-                // The original notification key is used as the tag so removals can be traced back.
-                nm.notify(m.key, m.key.hashCode(), n)
+                val canPost = nm.areNotificationsEnabled() && (Build.VERSION.SDK_INT < 33 ||
+                    c.checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) == PackageManager.PERMISSION_GRANTED)
+                val mode = p.displayMode
+                val popup = when (mode) {
+                    DisplayMode.POPUP, DisplayMode.BOTH -> true
+                    DisplayMode.AUTO -> !canPost
+                    else -> false
+                }
+                val system = when (mode) {
+                    DisplayMode.NOTIFICATION, DisplayMode.BOTH -> true
+                    DisplayMode.AUTO -> canPost
+                    else -> false
+                }
+                if (popup) Overlay.show(c, p, m.app, m.title.ifBlank { m.app }, m.text)
+                if (system && canPost) {
+                    nm.createNotificationChannel(
+                        NotificationChannel(CH, "Mirrored notifications", NotificationManager.IMPORTANCE_HIGH)
+                    )
+                    val n = Notification.Builder(c, CH)
+                        .setSmallIcon(R.drawable.ic_stat)
+                        .setContentTitle(m.title.ifBlank { m.app })
+                        .setContentText(m.text)
+                        .setSubText(m.app)
+                        .setWhen(m.ts)
+                        .setShowWhen(true)
+                        .setAutoCancel(true)
+                        .build()
+                    // The original notification key is used as the tag so removals can be traced back.
+                    nm.notify(m.key, m.key.hashCode(), n)
+                }
             }
             "dismiss" -> if (p.syncDismiss) {
                 nm.cancel(m.key, m.key.hashCode())

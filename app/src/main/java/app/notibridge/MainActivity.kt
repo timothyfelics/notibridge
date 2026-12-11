@@ -1,10 +1,13 @@
 package app.notibridge
 
 import android.Manifest
+import android.content.ComponentName
 import android.content.Intent
 import android.content.pm.PackageManager
+import android.net.Uri
 import android.os.Build
 import android.os.Bundle
+import android.os.PowerManager
 import android.provider.Settings
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.BackHandler
@@ -16,9 +19,9 @@ import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.selection.selectable
 import androidx.compose.foundation.selection.toggleable
 import androidx.compose.foundation.shape.CircleShape
-import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.*
@@ -37,6 +40,8 @@ import kotlinx.coroutines.withContext
 import java.net.Inet4Address
 import java.net.NetworkInterface
 import java.security.SecureRandom
+
+data class AppInfo(val pkg: String, val label: String)
 
 class MainActivity : ComponentActivity() {
     private val tick = mutableIntStateOf(0)
@@ -59,6 +64,8 @@ class MainActivity : ComponentActivity() {
         }
     }
 
+    // ---------------------------------------------------------------- checks and actions
+
     private fun listenerOn() = NotificationManagerCompat.getEnabledListenerPackages(this).contains(packageName)
 
     private fun postOn() = Build.VERSION.SDK_INT < 33 ||
@@ -67,11 +74,83 @@ class MainActivity : ComponentActivity() {
     private fun btOn() = Build.VERSION.SDK_INT < 31 ||
         checkSelfPermission(Manifest.permission.BLUETOOTH_CONNECT) == PackageManager.PERMISSION_GRANTED
 
+    private fun batteryOn(): Boolean = try {
+        getSystemService(PowerManager::class.java).isIgnoringBatteryOptimizations(packageName)
+    } catch (e: Exception) { false }
+
+    private fun isXiaomi() = Build.MANUFACTURER.lowercase() in setOf("xiaomi", "redmi", "poco")
+
+    private fun appInfoIntent() = Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, Uri.parse("package:$packageName"))
+
+    private fun askBattery() {
+        try {
+            startActivity(
+                Intent(Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS, Uri.parse("package:$packageName"))
+            )
+        } catch (e: Exception) {
+            try { startActivity(Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS)) } catch (_: Exception) {}
+        }
+    }
+
+    private fun openAutostart() {
+        try {
+            startActivity(
+                Intent().setComponent(
+                    ComponentName("com.miui.securitycenter", "com.miui.permcenter.autostart.AutoStartManagementActivity")
+                )
+            )
+        } catch (e: Exception) {
+            try { startActivity(appInfoIntent()) } catch (_: Exception) {}
+        }
+    }
+
+    /** @return false if this device has no settings page for the overlay permission. */
+    private fun askOverlay(): Boolean = try {
+        startActivity(Intent(Settings.ACTION_MANAGE_OVERLAY_PERMISSION, Uri.parse("package:$packageName")))
+        true
+    } catch (e: Exception) { false }
+
     private fun generatePass(): String {
         val chars = "abcdefghjkmnpqrstuvwxyz23456789"
         val r = SecureRandom()
         return (1..4).joinToString("-") { (1..4).map { chars[r.nextInt(chars.length)] }.joinToString("") }
     }
+
+    private fun localIps(): String = try {
+        NetworkInterface.getNetworkInterfaces().toList()
+            .filter { it.isUp && !it.isLoopback }
+            .flatMap { it.interfaceAddresses }
+            .map { it.address }
+            .filterIsInstance<Inet4Address>()
+            .joinToString(", ") { it.hostAddress ?: "" }
+    } catch (e: Exception) { "" }
+
+    private fun loadApps(): List<AppInfo> {
+        val i = Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LAUNCHER)
+        return packageManager.queryIntentActivities(i, 0)
+            .map { AppInfo(it.activityInfo.packageName, it.loadLabel(packageManager).toString()) }
+            .filter { it.pkg != packageName }
+            .distinctBy { it.pkg }
+            .sortedBy { it.label.lowercase() }
+    }
+
+    private fun versionName(): String = try {
+        packageManager.getPackageInfo(packageName, 0).versionName ?: "?"
+    } catch (e: Exception) { "?" }
+
+    @Suppress("DEPRECATION")
+    private fun signingFingerprint(): String = try {
+        val sigs = if (Build.VERSION.SDK_INT >= 28) {
+            packageManager.getPackageInfo(packageName, PackageManager.GET_SIGNING_CERTIFICATES)
+                .signingInfo?.apkContentsSigners
+        } else {
+            packageManager.getPackageInfo(packageName, PackageManager.GET_SIGNATURES).signatures
+        }
+        val d = java.security.MessageDigest.getInstance("SHA-256").digest(sigs!![0].toByteArray())
+        d.joinToString(":") { "%02X".format(it) }
+    } catch (e: Exception) { "unavailable" }
+
+    // ---------------------------------------------------------------- shell
 
     @Composable
     private fun AppTheme(content: @Composable () -> Unit) {
@@ -88,57 +167,72 @@ class MainActivity : ComponentActivity() {
 
     @Composable
     private fun Root(prefs: Prefs, tick: Int) {
-        var page by remember { mutableIntStateOf(0) }
-        BackHandler(enabled = page != 0) { page = 0 }
-        when (page) {
-            1 -> AboutScreen { page = 0 }
-            2 -> AppsScreen(prefs) { page = 0 }
-            else -> Screen(prefs, tick, { page = 1 }, { page = 2 })
+        var tab by remember { mutableIntStateOf(0) }
+        var apps by remember { mutableStateOf(false) }
+        BackHandler(enabled = apps || tab != 0) { if (apps) apps = false else tab = 0 }
+
+        if (apps) {
+            AppsScreen(prefs) { apps = false }
+        } else {
+            val items = listOf("🏠" to "Home", "🔔" to "Notifications", "📡" to "Connection", "ℹ️" to "About")
+            Scaffold(
+                bottomBar = {
+                    NavigationBar {
+                        items.forEachIndexed { i, (icon, label) ->
+                            NavigationBarItem(
+                                selected = tab == i,
+                                onClick = { tab = i },
+                                icon = { Text(icon) },
+                                label = { Text(label, maxLines = 1) },
+                            )
+                        }
+                    }
+                },
+            ) { inner ->
+                Box(Modifier.padding(inner).fillMaxSize()) {
+                    when (tab) {
+                        0 -> HomeScreen(prefs, tick)
+                        1 -> NotificationsScreen(prefs) { apps = true }
+                        2 -> ConnectionScreen(prefs, tick)
+                        else -> AboutScreen()
+                    }
+                }
+            }
         }
     }
 
+    // ---------------------------------------------------------------- tabs
+
     @Composable
-    private fun Screen(prefs: Prefs, tick: Int, onAbout: () -> Unit, onApps: () -> Unit) {
+    private fun HomeScreen(prefs: Prefs, tick: Int) {
         val ctx = LocalContext.current
         val status by Bridge.status.collectAsState()
         val lanPeers by Bridge.lanPeers.collectAsState()
-
         var enabled by remember { mutableStateOf(prefs.enabled) }
-        var send by remember { mutableStateOf(prefs.send) }
-        var receive by remember { mutableStateOf(prefs.receive) }
-        var sync by remember { mutableStateOf(prefs.syncDismiss) }
-        var showText by remember { mutableStateOf(prefs.showText) }
-        var lan by remember { mutableStateOf(prefs.useLan) }
-        var bt by remember { mutableStateOf(prefs.useBluetooth) }
-        var boot by remember { mutableStateOf(prefs.startOnBoot) }
-        var saved by remember { mutableStateOf(prefs.secret) }
-        var draft by remember { mutableStateOf(prefs.secret) }
-        var manual by remember { mutableStateOf(prefs.manualPeers) }
-        var reveal by remember { mutableStateOf(false) }
-        val myIps = remember(tick) { localIps() }
         var error by remember { mutableStateOf<String?>(null) }
+        var hasSecret by remember { mutableStateOf(prefs.secret.length >= 6) }
+        var overlayHint by remember { mutableStateOf(false) }
 
+        val myIps = remember(tick) { localIps() }
         val listenerOk = remember(tick) { listenerOn() }
         val postOk = remember(tick) { postOn() }
         val btOk = remember(tick) { btOn() }
-
-        fun restart() { if (prefs.enabled) Bridge.restart(ctx) }
+        val batteryOk = remember(tick) { batteryOn() }
+        val overlayOk = remember(tick) { Overlay.canDraw(ctx) }
         val serviceIntent = Intent(ctx, BridgeService::class.java)
 
-        Column(
-            Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(16.dp),
-            verticalArrangement = Arrangement.spacedBy(12.dp),
-        ) {
-            Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-                Text("Notibridge", style = MaterialTheme.typography.headlineMedium, modifier = Modifier.weight(1f))
-                TextButton(onClick = onAbout) { Text("About") }
-            }
+        val mode = prefs.displayMode
+        val showListener = !listenerOk
+        val showPost = !postOk && mode != DisplayMode.POPUP
+        val showBt = !btOk && prefs.useBluetooth
+        val showBattery = !batteryOk
+        val showOverlay = !overlayOk && mode != DisplayMode.NOTIFICATION
 
-            // ---- Master switch + status ----
+        Page("Notibridge") {
             Section("Bridge") {
                 ToggleRow("Bridge on", "Share and receive notifications while this is on", enabled) { on ->
                     if (on && prefs.secret.length < 6) {
-                        error = "Set a pairing passphrase (6+ characters) first."
+                        error = "Set a passphrase (6+ characters) first."
                     } else {
                         error = null
                         enabled = on
@@ -162,16 +256,16 @@ class MainActivity : ComponentActivity() {
                     Spacer(Modifier.width(8.dp))
                     Text(status, style = MaterialTheme.typography.bodyMedium)
                 }
-                if (myIps.isNotBlank()) {
+                if (enabled && prefs.useLan) {
                     Text(
-                        "This device: $myIps",
+                        "Devices found on LAN: $lanPeers",
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                     )
                 }
-                if (enabled && lan) {
+                if (myIps.isNotBlank()) {
                     Text(
-                        "Devices found on LAN: $lanPeers",
+                        "This device: $myIps",
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                     )
@@ -186,54 +280,65 @@ class MainActivity : ComponentActivity() {
                 ) { Text("Send test notification") }
             }
 
-            // ---- Pairing ----
-            Section("Pairing") {
-                OutlinedTextField(
-                    value = draft,
-                    onValueChange = { draft = it },
-                    label = { Text("Shared passphrase") },
-                    supportingText = { Text("Must be identical on every device") },
-                    singleLine = true,
-                    visualTransformation = if (reveal) VisualTransformation.None else PasswordVisualTransformation(),
-                    keyboardOptions = KeyboardOptions.Default,
-                    modifier = Modifier.fillMaxWidth(),
-                )
-                Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
-                    Button(
-                        enabled = draft.trim() != saved,
-                        onClick = {
-                            val d = draft.trim()
-                            if (d.length < 6) {
-                                error = "Passphrase must be at least 6 characters."
-                            } else {
-                                prefs.secret = d; saved = d; draft = d; error = null
-                                restart()
-                            }
-                        },
-                    ) { Text("Apply") }
-                    OutlinedButton(onClick = { draft = generatePass(); reveal = true }) { Text("Generate") }
-                    TextButton(onClick = { reveal = !reveal }) { Text(if (reveal) "Hide" else "Show") }
+            if (!hasSecret) {
+                Section("First, set a passphrase") {
+                    PassphraseCard(prefs) { hasSecret = prefs.secret.length >= 6 }
                 }
             }
 
-            // ---- What to share ----
-            Section("This device") {
+            Section("Setup") {
+                if (!(showListener || showPost || showBt || showBattery || showOverlay)) {
+                    Text("All set ✓")
+                }
+                if (showListener) CheckRow("Notification access", false, "Grant") {
+                    startActivity(Intent(Settings.ACTION_NOTIFICATION_LISTENER_SETTINGS))
+                }
+                if (showPost) CheckRow("Show notifications", false, "Allow") {
+                    if (Build.VERSION.SDK_INT >= 33) askPerms.launch(arrayOf(Manifest.permission.POST_NOTIFICATIONS))
+                }
+                if (showBt) CheckRow("Bluetooth access", false, "Allow") {
+                    if (Build.VERSION.SDK_INT >= 31) askPerms.launch(arrayOf(Manifest.permission.BLUETOOTH_CONNECT))
+                }
+                if (showBattery) CheckRow("Battery: allow running in background", false, "Allow") { askBattery() }
+                if (showOverlay) CheckRow("Pop-ups over other apps", false, "Allow") {
+                    if (!askOverlay()) overlayHint = true
+                }
+                if (overlayHint && showOverlay) {
+                    SelectionContainer {
+                        Text(
+                            "This device has no settings page for it. From a computer or phone, run:\n" +
+                                "adb shell appops set $packageName SYSTEM_ALERT_WINDOW allow",
+                            style = MaterialTheme.typography.bodySmall,
+                        )
+                    }
+                }
+            }
+        }
+    }
+
+    @Composable
+    private fun NotificationsScreen(prefs: Prefs, onApps: () -> Unit) {
+        val ctx = LocalContext.current
+        var send by remember { mutableStateOf(prefs.send) }
+        var showText by remember { mutableStateOf(prefs.showText) }
+        var sync by remember { mutableStateOf(prefs.syncDismiss) }
+        var receive by remember { mutableStateOf(prefs.receive) }
+        var mode by remember { mutableStateOf(prefs.displayMode) }
+        var pos by remember { mutableIntStateOf(prefs.popupPos) }
+        var secs by remember { mutableIntStateOf(prefs.popupSeconds) }
+        var hint by remember { mutableStateOf(false) }
+
+        Page("Notifications") {
+            Section("Sending") {
                 ToggleRow("Share my notifications", "Send notifications from this device to paired devices", send) {
                     send = it; prefs.send = it
-                }
-                ToggleRow("Show notifications from others", "Display notifications that arrive from paired devices", receive) {
-                    receive = it; prefs.receive = it
-                }
-                ToggleRow("Sync dismissals", "Dismissing a notification here dismisses it on the other device too", sync) {
-                    sync = it; prefs.syncDismiss = it
                 }
                 ToggleRow("Include notification text", "Off shares only the app name, never the content", showText) {
                     showText = it; prefs.showText = it
                 }
-            }
-
-            // ---- Apps ----
-            Section("Apps") {
+                ToggleRow("Sync dismissals", "Dismissing a notification here dismisses it on the other device too", sync) {
+                    sync = it; prefs.syncDismiss = it
+                }
                 val n = prefs.chosen.size
                 Text(
                     when {
@@ -242,20 +347,97 @@ class MainActivity : ComponentActivity() {
                         else -> "Sharing all apps except $n"
                     },
                     style = MaterialTheme.typography.bodyMedium,
+                    modifier = Modifier.padding(top = 8.dp),
                 )
                 Button(onClick = onApps, modifier = Modifier.padding(top = 8.dp)) { Text("Choose apps") }
             }
 
-            // ---- Connections ----
+            Section("Showing") {
+                ToggleRow("Show notifications from others", "Display notifications that arrive from paired devices", receive) {
+                    receive = it; prefs.receive = it
+                }
+                Text("How to show them", style = MaterialTheme.typography.titleSmall, modifier = Modifier.padding(top = 8.dp))
+                RadioRow("Automatic", "Pop-up if this device blocks notifications, otherwise a notification", mode == DisplayMode.AUTO) {
+                    mode = DisplayMode.AUTO; prefs.displayMode = DisplayMode.AUTO
+                }
+                RadioRow("Notification only", "Normal Android notifications", mode == DisplayMode.NOTIFICATION) {
+                    mode = DisplayMode.NOTIFICATION; prefs.displayMode = DisplayMode.NOTIFICATION
+                }
+                RadioRow("Pop-up only", "A card drawn over other apps. Good for TVs", mode == DisplayMode.POPUP) {
+                    mode = DisplayMode.POPUP; prefs.displayMode = DisplayMode.POPUP
+                }
+                RadioRow("Both", "Notification and pop-up together", mode == DisplayMode.BOTH) {
+                    mode = DisplayMode.BOTH; prefs.displayMode = DisplayMode.BOTH
+                }
+
+                if (mode != DisplayMode.NOTIFICATION) {
+                    Text("Pop-up position", style = MaterialTheme.typography.titleSmall, modifier = Modifier.padding(top = 12.dp))
+                    val arrows = listOf("↖", "↑", "↗", "←", "•", "→", "↙", "↓", "↘")
+                    Column(Modifier.padding(top = 4.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                        for (r in 0..2) {
+                            Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                                for (c in 0..2) {
+                                    val i = r * 3 + c
+                                    val m = Modifier.weight(1f).height(48.dp)
+                                    if (pos == i) {
+                                        Button(onClick = { pos = i; prefs.popupPos = i }, modifier = m) { Text(arrows[i]) }
+                                    } else {
+                                        OutlinedButton(onClick = { pos = i; prefs.popupPos = i }, modifier = m) { Text(arrows[i]) }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    Text("Stays on screen for $secs seconds", modifier = Modifier.padding(top = 12.dp))
+                    Slider(
+                        value = secs.toFloat(),
+                        onValueChange = { secs = it.toInt() },
+                        onValueChangeFinished = { prefs.popupSeconds = secs },
+                        valueRange = 3f..30f,
+                        steps = 26,
+                    )
+                    OutlinedButton(onClick = {
+                        prefs.popupSeconds = secs
+                        if (Overlay.canDraw(ctx)) {
+                            Overlay.show(ctx, prefs, "Notibridge", "Preview", "This is how pop-ups will look here.")
+                        } else if (!askOverlay()) {
+                            hint = true
+                        }
+                    }) { Text("Preview pop-up") }
+                    if (hint) {
+                        SelectionContainer {
+                            Text(
+                                "This device has no settings page for it. From a computer or phone, run:\n" +
+                                    "adb shell appops set $packageName SYSTEM_ALERT_WINDOW allow",
+                                style = MaterialTheme.typography.bodySmall,
+                            )
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    @Composable
+    private fun ConnectionScreen(prefs: Prefs, tick: Int) {
+        val ctx = LocalContext.current
+        var lan by remember { mutableStateOf(prefs.useLan) }
+        var bt by remember { mutableStateOf(prefs.useBluetooth) }
+        var boot by remember { mutableStateOf(prefs.startOnBoot) }
+        var manual by remember { mutableStateOf(prefs.manualPeers) }
+        val batteryOk = remember(tick) { batteryOn() }
+        fun restart() { if (prefs.enabled) Bridge.restart(ctx) }
+
+        Page("Connection") {
+            Section("Pairing") {
+                PassphraseCard(prefs) { }
+            }
             Section("Connections") {
                 ToggleRow("Wi-Fi / LAN", "Fastest. Devices must be on the same network", lan) {
                     lan = it; prefs.useLan = it; restart()
                 }
                 ToggleRow("Bluetooth fallback", "Used when no device is reachable over LAN. Pair devices in system settings first", bt) {
                     bt = it; prefs.useBluetooth = it; restart()
-                }
-                ToggleRow("Start on boot", "Resume automatically after the device restarts", boot) {
-                    boot = it; prefs.startOnBoot = it
                 }
                 Row(Modifier.padding(top = 8.dp), verticalAlignment = Alignment.CenterVertically) {
                     OutlinedTextField(
@@ -269,39 +451,79 @@ class MainActivity : ComponentActivity() {
                     TextButton(onClick = { restart() }) { Text("Apply") }
                 }
             }
-
-            // ---- Permissions ----
-            Section("Setup checklist") {
-                CheckRow("Notification access", listenerOk, "Grant") {
-                    startActivity(Intent(Settings.ACTION_NOTIFICATION_LISTENER_SETTINGS))
+            Section("Keep running") {
+                ToggleRow("Start on boot", "Resume automatically after the device restarts", boot) {
+                    boot = it; prefs.startOnBoot = it
                 }
-                CheckRow("Show notifications", postOk, "Allow") {
-                    if (Build.VERSION.SDK_INT >= 33) askPerms.launch(arrayOf(Manifest.permission.POST_NOTIFICATIONS))
-                }
-                CheckRow("Bluetooth access", btOk, "Allow") {
-                    if (Build.VERSION.SDK_INT >= 31) askPerms.launch(arrayOf(Manifest.permission.BLUETOOTH_CONNECT))
+                CheckRow(
+                    if (batteryOk) "Battery: running in background is allowed" else "Battery: restricted",
+                    batteryOk, "Allow",
+                ) { askBattery() }
+                if (isXiaomi()) {
+                    Row(Modifier.fillMaxWidth().padding(top = 4.dp), verticalAlignment = Alignment.CenterVertically) {
+                        Column(Modifier.weight(1f).padding(end = 12.dp)) {
+                            Text("Xiaomi Autostart")
+                            Text(
+                                "Turn Notibridge on in the page that opens",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            )
+                        }
+                        OutlinedButton(onClick = { openAutostart() }) { Text("Open") }
+                    }
                 }
             }
-
         }
     }
 
-    private fun localIps(): String = try {
-        NetworkInterface.getNetworkInterfaces().toList()
-            .filter { it.isUp && !it.isLoopback }
-            .flatMap { it.interfaceAddresses }
-            .map { it.address }
-            .filterIsInstance<Inet4Address>()
-            .joinToString(", ") { it.hostAddress ?: "" }
-    } catch (e: Exception) { "" }
-
-    private fun loadApps(): List<AppInfo> {
-        val i = Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LAUNCHER)
-        return packageManager.queryIntentActivities(i, 0)
-            .map { AppInfo(it.activityInfo.packageName, it.loadLabel(packageManager).toString()) }
-            .filter { it.pkg != packageName }
-            .distinctBy { it.pkg }
-            .sortedBy { it.label.lowercase() }
+    @Composable
+    private fun AboutScreen() {
+        Page("About") {
+            Section("Notibridge") {
+                Text("Version ${versionName()}")
+                Spacer(Modifier.height(4.dp))
+                Text(
+                    "Mirrors notifications between your own phones and Android TV, over your local network " +
+                        "with Bluetooth as a fallback.",
+                    style = MaterialTheme.typography.bodyMedium,
+                )
+            }
+            Section("Privacy") {
+                Text(
+                    "No servers, no accounts, no analytics, no internet traffic. Notifications travel directly " +
+                        "between devices that share your passphrase, encrypted with AES-256-GCM. " +
+                        "Nothing is stored beyond your settings.",
+                    style = MaterialTheme.typography.bodyMedium,
+                )
+            }
+            Section("License") {
+                Text(
+                    "Free software under the GNU General Public License v3.0 or later. " +
+                        "Copyright (C) 2026 RiftOpt.\n\nThis program comes with ABSOLUTELY NO WARRANTY. " +
+                        "You may redistribute and modify it under the terms of the GPL; see the LICENSE file in the source.",
+                    style = MaterialTheme.typography.bodyMedium,
+                )
+            }
+            Section("Signing key (SHA-256)") {
+                SelectionContainer {
+                    Text(signingFingerprint(), style = MaterialTheme.typography.bodySmall)
+                }
+                Spacer(Modifier.height(4.dp))
+                Text(
+                    "Every official build is signed with the same key, so updates install over older versions. " +
+                        "Compare this value with the one in the README to verify your copy.",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+            }
+            Section("Open-source components") {
+                Text(
+                    "AndroidX, Jetpack Compose, Material 3, Kotlin and kotlinx.coroutines, " +
+                        "all licensed under the Apache License 2.0.",
+                    style = MaterialTheme.typography.bodyMedium,
+                )
+            }
+        }
     }
 
     @Composable
@@ -353,77 +575,54 @@ class MainActivity : ComponentActivity() {
         }
     }
 
-    private fun versionName(): String = try {
-        packageManager.getPackageInfo(packageName, 0).versionName ?: "?"
-    } catch (e: Exception) { "?" }
-
-    @Suppress("DEPRECATION")
-    private fun signingFingerprint(): String = try {
-        val sigs = if (Build.VERSION.SDK_INT >= 28) {
-            packageManager.getPackageInfo(packageName, PackageManager.GET_SIGNING_CERTIFICATES)
-                .signingInfo?.apkContentsSigners
-        } else {
-            packageManager.getPackageInfo(packageName, PackageManager.GET_SIGNATURES).signatures
-        }
-        val d = java.security.MessageDigest.getInstance("SHA-256").digest(sigs!![0].toByteArray())
-        d.joinToString(":") { "%02X".format(it) }
-    } catch (e: Exception) { "unavailable" }
+    // ---------------------------------------------------------------- building blocks
 
     @Composable
-    private fun AboutScreen(onBack: () -> Unit) {
+    private fun Page(title: String, content: @Composable ColumnScope.() -> Unit) {
         Column(
             Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(16.dp),
             verticalArrangement = Arrangement.spacedBy(12.dp),
         ) {
-            Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-                Text("About", style = MaterialTheme.typography.headlineMedium, modifier = Modifier.weight(1f))
-                TextButton(onClick = onBack) { Text("Back") }
-            }
-            Section("Notibridge") {
-                Text("Version ${versionName()}")
-                Spacer(Modifier.height(4.dp))
-                Text(
-                    "Mirrors notifications between your own phones and Android TV, over your local network " +
-                        "with Bluetooth as a fallback.",
-                    style = MaterialTheme.typography.bodyMedium,
-                )
-            }
-            Section("Privacy") {
-                Text(
-                    "No servers, no accounts, no analytics, no internet traffic. Notifications travel directly " +
-                        "between devices that share your passphrase, encrypted with AES-256-GCM. " +
-                        "Nothing is stored beyond your settings.",
-                    style = MaterialTheme.typography.bodyMedium,
-                )
-            }
-            Section("License") {
-                Text(
-                    "Free software under the GNU General Public License v3.0 or later. " +
-                        "Copyright (C) 2026 RiftOpt.\n\nThis program comes with ABSOLUTELY NO WARRANTY. " +
-                        "You may redistribute and modify it under the terms of the GPL; see the LICENSE file in the source.",
-                    style = MaterialTheme.typography.bodyMedium,
-                )
-            }
-            Section("Signing key (SHA-256)") {
-                SelectionContainer {
-                    Text(signingFingerprint(), style = MaterialTheme.typography.bodySmall)
-                }
-                Spacer(Modifier.height(4.dp))
-                Text(
-                    "Every build is signed with the same key, so updates install over older versions. " +
-                        "Compare this value with the one in the README to verify your copy.",
-                    style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                )
-            }
-            Section("Open-source components") {
-                Text(
-                    "AndroidX, Jetpack Compose, Material 3, Kotlin and kotlinx.coroutines, " +
-                        "all licensed under the Apache License 2.0.",
-                    style = MaterialTheme.typography.bodyMedium,
-                )
-            }
+            Text(title, style = MaterialTheme.typography.headlineMedium)
+            content()
         }
+    }
+
+    @Composable
+    private fun PassphraseCard(prefs: Prefs, onApplied: () -> Unit) {
+        val ctx = LocalContext.current
+        var saved by remember { mutableStateOf(prefs.secret) }
+        var draft by remember { mutableStateOf(prefs.secret) }
+        var reveal by remember { mutableStateOf(false) }
+        var error by remember { mutableStateOf<String?>(null) }
+
+        OutlinedTextField(
+            value = draft,
+            onValueChange = { draft = it },
+            label = { Text("Shared passphrase") },
+            supportingText = { Text("Must be identical on every device") },
+            singleLine = true,
+            visualTransformation = if (reveal) VisualTransformation.None else PasswordVisualTransformation(),
+            modifier = Modifier.fillMaxWidth(),
+        )
+        Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
+            Button(
+                enabled = draft.trim() != saved,
+                onClick = {
+                    val d = draft.trim()
+                    if (d.length < 6) {
+                        error = "Passphrase must be at least 6 characters."
+                    } else {
+                        prefs.secret = d; saved = d; draft = d; error = null
+                        if (prefs.enabled) Bridge.restart(ctx)
+                        onApplied()
+                    }
+                },
+            ) { Text("Apply") }
+            OutlinedButton(onClick = { draft = generatePass(); reveal = true }) { Text("Generate") }
+            TextButton(onClick = { reveal = !reveal }) { Text(if (reveal) "Hide" else "Show") }
+        }
+        error?.let { Text(it, color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.bodySmall) }
     }
 
     @Composable
@@ -457,6 +656,22 @@ class MainActivity : ComponentActivity() {
     }
 
     @Composable
+    private fun RadioRow(title: String, desc: String, selected: Boolean, onClick: () -> Unit) {
+        Row(
+            Modifier.fillMaxWidth()
+                .selectable(selected = selected, role = Role.RadioButton, onClick = onClick)
+                .padding(vertical = 6.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            RadioButton(selected = selected, onClick = null)
+            Column(Modifier.padding(start = 12.dp)) {
+                Text(title, style = MaterialTheme.typography.bodyLarge)
+                Text(desc, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+            }
+        }
+    }
+
+    @Composable
     private fun CheckRow(label: String, ok: Boolean, action: String, onAction: () -> Unit) {
         Row(Modifier.fillMaxWidth().padding(vertical = 2.dp), verticalAlignment = Alignment.CenterVertically) {
             Text(
@@ -469,5 +684,3 @@ class MainActivity : ComponentActivity() {
         }
     }
 }
-
-data class AppInfo(val pkg: String, val label: String)

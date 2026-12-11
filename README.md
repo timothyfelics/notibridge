@@ -7,7 +7,7 @@ your devices. No servers, no accounts, no analytics.
 
 ## Features
 - One universal APK (phone and Android TV launcher). Android 8.0+ (minSdk 26)
-- Per-device toggles: share, receive, sync dismissals, include text, LAN, Bluetooth, start on boot
+- Four tabs (Home, Notifications, Connection, About), per-device toggles, per-app choice, notification or on-screen pop-up display with configurable position (for TVs that block notifications)
 - Test-notification button, live LAN peer count, and per-app choice of what gets shared
 - Small, minified release build
 

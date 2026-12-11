@@ -3,6 +3,8 @@ package app.notibridge
 import android.content.Context
 import java.util.UUID
 
+enum class DisplayMode { AUTO, NOTIFICATION, POPUP, BOTH }
+
 class Prefs(ctx: Context) {
     private val sp = ctx.applicationContext.getSharedPreferences("notibridge", Context.MODE_PRIVATE)
 
@@ -38,6 +40,15 @@ class Prefs(ctx: Context) {
     var chosen: Set<String>
         get() = sp.getStringSet("chosen", emptySet())?.toSet() ?: emptySet()
         set(v) = sp.edit().putStringSet("chosen", HashSet(v)).apply()
+
+    /** How incoming notifications are shown on this device. */
+    var displayMode: DisplayMode
+        get() = try { DisplayMode.valueOf(sp.getString("dmode", "AUTO") ?: "AUTO") } catch (e: Exception) { DisplayMode.AUTO }
+        set(v) = sp.edit().putString("dmode", v.name).apply()
+
+    /** Pop-up position on a 3x3 grid, 0 = top left ... 8 = bottom right. */
+    var popupPos: Int get() = sp.getInt("ppos", 2); set(v) = sp.edit().putInt("ppos", v).apply()
+    var popupSeconds: Int get() = sp.getInt("psec", 8); set(v) = sp.edit().putInt("psec", v).apply()
 
     fun appAllowed(pkg: String): Boolean = if (onlyChosen) pkg in chosen else pkg !in chosen
 
